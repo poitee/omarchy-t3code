@@ -4,7 +4,7 @@
   "name": "T3 Code",
   "version": "2.1.0",
   "author": "poitee",
-  "description": "T3 Code Inbox & live status island for Omarchy: glanceable phase counts, fleet-wide thread triage, inline approvals & stops, provider quotas, and instant desktop app deep links.",
+  "description": "Unofficial community T3 Code Inbox & live status island for Omarchy (not affiliated with or endorsed by T3 Tools): glanceable phase counts, fleet-wide thread triage, inline approvals & stops, multi-account availability, and desktop app deep links.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "T3 Code",
-    "description": "Live T3 Code island & Inbox Zero panel across local and linked fleet environments, opening directly in the T3 Code desktop app.",
+    "description": "Unofficial community bar island & Inbox Zero panel for T3 Code across local and linked fleet environments (not affiliated with or sanctioned by T3 Tools).",
     "category": "AI",
     "allowMultiple": false,
     "defaultSection": "right",

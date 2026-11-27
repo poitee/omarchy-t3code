@@ -1,6 +1,8 @@
 # T3 Code for Omarchy (`poitee.t3code`)
 
-A native [Omarchy](https://omarchy.org) 4.0+ Quickshell bar island and Inbox Zero panel for [T3 Code](https://t3.codes) — built around speed, keyboard-first triage, T3's own phase semantics, multi-account usage availability, and native desktop app continuity.
+An **unofficial**, independent community [Omarchy](https://omarchy.org) 4.0+ Quickshell bar island and Inbox Zero panel for [T3 Code](https://t3.codes) — built around speed, keyboard-first triage, phase semantics, multi-account usage availability, and native desktop app continuity.
+
+> **Disclaimer:** This is an independent, unofficial community plugin. It is **not** affiliated with, endorsed by, sponsored by, or sanctioned by T3 Tools, Ping Labs, or the T3 Code project. "T3 Code" and related names are the property of their respective owners.
 
 <p align="center">
   <img src="preview.png" alt="T3 Code for Omarchy — Bar island, Inbox Zero panel, and Fleet & Multi-Account Availability drawer" width="900">
