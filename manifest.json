@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "poitee.t3code",
+  "name": "T3 Code",
+  "version": "2.1.0",
+  "author": "poitee",
+  "description": "T3 Code Inbox & live status island for Omarchy: glanceable phase counts, fleet-wide thread triage, inline approvals & stops, provider quotas, and instant desktop app deep links.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "T3 Code",
+    "description": "Live T3 Code island & Inbox Zero panel across local and linked fleet environments, opening directly in the T3 Code desktop app.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "colorMode": "T3",
+      "syncFleet": true,
+      "notifyOnAttention": true
+    },
+    "schema": [
+      {
+        "key": "colorMode",
+        "type": "enum",
+        "label": "Phase colors",
+        "options": ["T3", "Theme"],
+        "defaultValue": "T3",
+        "description": "Use T3 Code's vivid phase colors (amber, violet, sky, emerald) or your Omarchy theme accents."
+      },
+      {
+        "key": "syncFleet",
+        "type": "boolean",
+        "label": "Sync linked fleet threads",
+        "defaultValue": true,
+        "description": "Read active and unsettled threads from linked T3 environments over key-based SSH."
+      },
+      {
+        "key": "notifyOnAttention",
+        "type": "boolean",
+        "label": "Notify when agents need you",
+        "defaultValue": true,
+        "description": "Send a desktop notification when a background thread requests approval, asks for input, or fails while T3 Code is not focused."
+      }
+    ]
+  }
+}
