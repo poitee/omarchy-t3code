@@ -13,9 +13,11 @@ import html
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -35,31 +37,94 @@ ENV_ID_FILE = T3_USERDATA / "environment-id"
 STATE_DB = T3_USERDATA / "statev2.sqlite"
 SERVICE_ENV_FILE = T3_HOME / "service.env"
 XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config")).expanduser()
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME") or (HOME / ".cache")).expanduser()
 ENV_D_FILE = XDG_CONFIG_HOME / "environment.d" / "90-t3code-telemetry.conf"
 APPIMAGE_PATH = HOME / ".local" / "share" / "t3code" / "T3-Code.AppImage"
 
 _home_hash = hashlib.sha256(str(T3_HOME).encode("utf-8")).hexdigest()[:10]
-_runtime_base = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+
+
+def _resolve_private_runtime_dir() -> Path:
+    """Return an owner-private runtime/cache directory (never falls back to shared /tmp)."""
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_rt:
+        p = Path(xdg_rt)
+        try:
+            st = os.lstat(str(p))
+            if (
+                p.is_absolute()
+                and stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and (st.st_mode & 0o077) == 0
+            ):
+                return p / "poitee-t3code"
+        except OSError:
+            pass
+    return XDG_CACHE_HOME / "poitee-t3code"
+
+
+def open_verified_private_dir(path: Path, create: bool = False):
+    """Open `path` without following symlinks and verify it is an owner-only (0700) directory.
+
+    Returns an open directory fd on success (caller must close) or None if unsafe/missing.
+    """
+    uid = os.geteuid()
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if create:
+            if not path.parent.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.mkdir(str(path), 0o700)
+            except FileExistsError:
+                pass
+        dfd = os.open(str(path), os.O_RDONLY | o_dir | o_nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            os.close(dfd)
+            return None
+        if (st.st_mode & 0o077) != 0:
+            if create:
+                os.fchmod(dfd, 0o700)
+                st = os.fstat(dfd)
+            if (st.st_mode & 0o077) != 0:
+                os.close(dfd)
+                return None
+        return dfd
+    except OSError:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
+        return None
+
+
+PRIVATE_RUNTIME_DIR = _resolve_private_runtime_dir()
 FLEET_CACHE_PATH = Path(
     os.environ.get("POITEE_T3CODE_CACHE")
-    or (_runtime_base / f"poitee-t3code-fleet-{_home_hash}.json")
-)
-SSH_MUX_DIR = _runtime_base / f"poitee-t3code-ssh-{_home_hash}"
+    or (PRIVATE_RUNTIME_DIR / f"fleet-{_home_hash}.json")
+).expanduser()
+SSH_MUX_DIR = PRIVATE_RUNTIME_DIR / f"ssh-{_home_hash}"
 
 
 def ssh_base_args(timeout_sec: int = 2) -> list:
     args = ["ssh", "-4", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_sec}"]
-    try:
-        SSH_MUX_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(SSH_MUX_DIR, 0o700)
+    dfd = open_verified_private_dir(SSH_MUX_DIR, create=True)
+    if dfd is not None:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
         ctrl = str(SSH_MUX_DIR / "%C")
         args += [
             "-o", "ControlMaster=auto",
             "-o", "ControlPersist=300",
             "-o", f"ControlPath={ctrl}",
         ]
-    except OSError:
-        pass
     return args
 
 MAX_PROJECTS = 8
@@ -1490,10 +1555,32 @@ def fetch_remote_threads(env: dict) -> list:
 
 
 def read_fleet_cache() -> dict:
+    uid = os.geteuid()
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = open_verified_private_dir(FLEET_CACHE_PATH.parent, create=False)
+    if dfd is None:
+        return {}
+    fd = -1
     try:
-        if not FLEET_CACHE_PATH.is_file():
+        fd = os.open(FLEET_CACHE_PATH.name, os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != uid
+            or (st.st_mode & 0o077) != 0
+            or st.st_size <= 0
+            or st.st_size > 524288
+        ):
             return {}
-        data = json.loads(FLEET_CACHE_PATH.read_bytes()[:524288].decode("utf-8", errors="replace"))
+        chunks = []
+        total = 0
+        while total < 524288:
+            buf = os.read(fd, min(65536, 524288 - total))
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+        data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
         if not isinstance(data, dict):
             return {}
         if time.time() - float(data.get("ts") or 0) > 900:
@@ -1501,6 +1588,16 @@ def read_fleet_cache() -> dict:
         return data
     except Exception:
         return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
 
 
 def write_fleet_cache(
@@ -1510,8 +1607,24 @@ def write_fleet_cache(
     source_accounts: list = None,
     source_accounts_ts: float = 0.0,
 ):
+    uid = os.geteuid()
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = open_verified_private_dir(FLEET_CACHE_PATH.parent, create=True)
+    if dfd is None:
+        return
+    name = FLEET_CACHE_PATH.name
+    tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = -1
+    created_tmp = False
     try:
-        FLEET_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # Refuse to replace symlinks, directories, or entries not owned by this user
+        try:
+            existing = os.lstat(name, dir_fd=dfd)
+            if not stat.S_ISREG(existing.st_mode) or existing.st_uid != uid:
+                return
+        except FileNotFoundError:
+            pass
+
         payload = {
             "ts": time.time(),
             "environments": envs,
@@ -1520,10 +1633,44 @@ def write_fleet_cache(
             "sourceAccounts": source_accounts or [],
             "sourceAccountsTs": source_accounts_ts,
         }
-        FLEET_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
-        os.chmod(FLEET_CACHE_PATH, 0o600)
+        raw = json.dumps(payload).encode("utf-8")
+
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+            0o600,
+            dir_fd=dfd,
+        )
+        created_tmp = True
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        created_tmp = False
     except Exception:
         pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
 
 
 def build_counts(threads: list) -> dict:

@@ -32,8 +32,9 @@ An **unofficial**, independent community [Omarchy](https://omarchy.org) 4.0+ Qui
 
 ### Permissions & Privacy
 
-- No `sudo` or `pkexec` is required.
+- No sudo or pkexec is required.
 - Reads local `$T3CODE_HOME/userdata/statev2.sqlite` strictly in read-only mode (`?mode=ro`).
+- Stores its fleet cache and optional SSH multiplex sockets strictly inside an owner-only (`0700`) private directory under `$XDG_RUNTIME_DIR/poitee-t3code` (or `$XDG_CACHE_HOME/poitee-t3code` when `XDG_RUNTIME_DIR` is unset — never shared `/tmp`), using `O_NOFOLLOW`, `O_CREAT | O_EXCL`, `0600` creation permissions, atomic `os.replace`, and ownership/regular-file verification on reads.
 - Only writes to `$T3CODE_HOME/service.env`, `$XDG_CONFIG_HOME/environment.d/90-t3code-telemetry.conf`, and your user session environment (`systemctl --user set-environment` / `unset-environment`) when you explicitly click the telemetry toggle.
 - Never exposes peer-link secrets, auth tokens, or raw account email addresses in JSON output or UI.
 

@@ -659,7 +659,82 @@ print("ok")
             st_empty = run_helper(["status"], env_empty)
             assert st_empty["server"]["running"] is False and st_empty["threads"] == []
 
-        print("  OK: isolated fixture E2E passed (all 7 phases, WebSocket RPC, deep links, Hyprland fallback, telemetry)")
+            # G. Private runtime dir & atomic fleet cache security (no /tmp fallback, O_NOFOLLOW, 0700/0600, symlink refusal)
+            cache_sec_env = dict(env)
+            cache_sec_env.pop("XDG_RUNTIME_DIR", None)
+            cache_sec_env.pop("POITEE_T3CODE_CACHE", None)
+            xdg_cache_home = tmp / "xdg_cache"
+            xdg_cache_home.mkdir()
+            cache_sec_env["XDG_CACHE_HOME"] = str(xdg_cache_home)
+            cache_sec_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            sec_driver = f"""
+import json, os, stat, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PLUGIN_DIR)!r})
+import t3_helper as h
+
+# 1. No /tmp fallback when XDG_RUNTIME_DIR is unset (resolves strictly under XDG_CACHE_HOME, or ~/.cache when XDG_CACHE_HOME is unset)
+assert h.PRIVATE_RUNTIME_DIR == Path({str(xdg_cache_home)!r}) / "poitee-t3code", f"expected XDG_CACHE_HOME fallback: {{h.PRIVATE_RUNTIME_DIR}}"
+assert str(h.FLEET_CACHE_PATH).startswith(str(h.PRIVATE_RUNTIME_DIR) + os.sep), f"cache not inside private dir: {{h.FLEET_CACHE_PATH}}"
+assert not str(Path.home() / ".cache" / "poitee-t3code").startswith("/tmp/")
+
+# 2. Atomic write creates 0700 dir and 0600 cache file with no stray .tmp files, readable back
+h.write_fleet_cache([{{"id": "e1", "label": "box1", "reachable": True}}], [{{"id": "t1", "phase": "working"}}])
+dir_st = os.lstat(str(h.FLEET_CACHE_PATH.parent))
+file_st = os.lstat(str(h.FLEET_CACHE_PATH))
+assert (dir_st.st_mode & 0o777) == 0o700, f"dir mode not 0700: {{oct(dir_st.st_mode)}}"
+assert (file_st.st_mode & 0o777) == 0o600, f"file mode not 0600: {{oct(file_st.st_mode)}}"
+assert not list(h.FLEET_CACHE_PATH.parent.glob("*.tmp")), "stray .tmp file left behind"
+loaded = h.read_fleet_cache()
+assert len(loaded.get("remoteThreads", [])) == 1
+
+# 3. Over-permissive (0644) cache file is rejected on read
+os.chmod(str(h.FLEET_CACHE_PATH), 0o644)
+assert h.read_fleet_cache() == {{}}, "0644 cache file must be rejected"
+
+# 4. Pre-planted symlink at cache path is refused on read AND write never truncates/chmods victim target
+victim = Path({str(tmp)!r}) / "victim.txt"
+victim.write_text(json.dumps({{"ts": time.time(), "environments": [], "remoteThreads": [{{"id": "poison"}}]}}), encoding="utf-8")
+os.chmod(str(victim), 0o644)
+h.FLEET_CACHE_PATH.unlink()
+os.symlink(str(victim), str(h.FLEET_CACHE_PATH))
+assert h.read_fleet_cache() == {{}}, "symlink cache must be rejected on read"
+h.write_fleet_cache([{{"id": "e2"}}], [{{"id": "t2"}}])
+assert "poison" in victim.read_text(encoding="utf-8"), "symlink target was modified!"
+assert (os.lstat(str(victim)).st_mode & 0o777) == 0o644, "symlink target permissions changed!"
+
+# 5. Symlinked parent directory is rejected on both read & write
+real_dir = Path({str(tmp)!r}) / "real_priv"
+real_dir.mkdir(mode=0o700)
+link_dir = Path({str(tmp)!r}) / "link_priv"
+os.symlink(str(real_dir), str(link_dir))
+h.FLEET_CACHE_PATH = link_dir / "fleet.json"
+h.write_fleet_cache([{{"id": "e3"}}], [{{"id": "t3"}}])
+assert not (real_dir / "fleet.json").exists(), "wrote through symlinked parent dir!"
+assert h.read_fleet_cache() == {{}}, "read through symlinked parent dir!"
+
+# 6. Symlinked SSH_MUX_DIR safely omits ControlMaster/ControlPath
+mux_link = Path({str(tmp)!r}) / "mux_link"
+os.symlink(str(real_dir), str(mux_link))
+h.SSH_MUX_DIR = mux_link
+ssh_args = h.ssh_base_args(2)
+assert "ControlMaster=auto" not in ssh_args, f"used symlinked SSH_MUX_DIR: {{ssh_args}}"
+
+print("CACHE_SECURITY_OK")
+"""
+            sec_res = subprocess.run(
+                [sys.executable, "-c", sec_driver],
+                env=cache_sec_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert sec_res.returncode == 0 and "CACHE_SECURITY_OK" in sec_res.stdout, (
+                f"cache security test failed:\nstdout={sec_res.stdout}\nstderr={sec_res.stderr}"
+            )
+
+        print("  OK: isolated fixture E2E passed (all 7 phases, WebSocket RPC, deep links, Hyprland fallback, telemetry, cache security)")
     finally:
         server.stop()
 
