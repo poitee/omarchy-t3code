@@ -816,10 +816,12 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  WatchedFile {
+  FileView {
     id: runtimeWatcher
     path: root.runtimeJsonPath
-    onTextChanged: {
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
       if (root.demoMode || root.opened) return
       var now = Date.now()
       if (now - root.lastWatchMs >= 4000) {
@@ -829,10 +831,12 @@ Panel {
     }
   }
 
-  WatchedFile {
+  FileView {
     id: walWatcher
     path: root.stateWalPath
-    onTextChanged: {
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
       if (root.demoMode || root.opened) return
       var now = Date.now()
       if (now - root.lastWalWatchMs >= 4000) {
