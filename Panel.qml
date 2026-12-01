@@ -77,6 +77,10 @@ Panel {
   property string selectedModelSlug: ""
   property bool newThreadWorktree: false
   property bool actionBusy: false
+  property bool pendingFleetResync: false
+  property int actionGen: 0
+  property int syncStartedGen: 0
+  property var optimisticOverrides: ({})
   property string replyThreadId: ""
   property string replyEnvId: ""
   property string replyDraft: ""
@@ -348,13 +352,53 @@ Panel {
   function refreshStatus(syncFleet) {
     if (demoMode) return
     if (syncFleet && syncFleetEnabled) {
-      if (!syncProc.running) {
+      if (syncProc.running) {
+        pendingFleetResync = true
+      } else {
+        syncStartedGen = actionGen
         syncingFleet = true
         syncProc.running = true
       }
       return
     }
     if (!statusProc.running) statusProc.running = true
+  }
+
+  function applyOptimisticOverrides(list) {
+    var overrides = root.optimisticOverrides || ({})
+    var keys = Object.keys(overrides)
+    if (keys.length === 0) return { threads: list, applied: false }
+    var now = Date.now()
+    var active = {}
+    var activeCount = 0
+    for (var k = 0; k < keys.length; k++) {
+      var ov = overrides[keys[k]]
+      if (ov && ov.untilMs > now) {
+        active[keys[k]] = ov
+        activeCount += 1
+      }
+    }
+    if (activeCount !== keys.length) root.optimisticOverrides = active
+    if (activeCount === 0) return { threads: list, applied: false }
+    var out = []
+    var applied = false
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i]
+      var key = t ? (String(t.environmentId || "") + "|" + String(t.id || "")) : ""
+      var patch = key !== "" ? active[key] : null
+      if (patch) {
+        var copy = Object.assign({}, t)
+        if (patch.phase !== undefined) copy.phase = patch.phase
+        if (patch.pinned !== undefined) copy.pinned = patch.pinned
+        if (patch.pendingApprovalId !== undefined) copy.pendingApprovalId = patch.pendingApprovalId
+        if (patch.subagentCount !== undefined) copy.subagentCount = patch.subagentCount
+        out.push(copy)
+        applied = true
+      } else {
+        out.push(t)
+      }
+    }
+    return { threads: out, applied: applied }
   }
 
   function applyStatus(raw, fromSync) {
@@ -382,7 +426,22 @@ Panel {
         root.telemetryEnabled = Boolean(d.telemetry.enabled)
         root.telemetryNeedsRestart = Boolean(d.telemetry.needsRestart)
       }
-      if (d.counts && typeof d.counts === "object") {
+      if (fromSync && !root.actionBusy && root.syncStartedGen >= root.actionGen) {
+        root.optimisticOverrides = ({})
+      }
+      root.projects = Array.isArray(d.projects) ? d.projects.slice(0, 8) : []
+      root.providers = Array.isArray(d.providers) ? d.providers.slice(0, 8) : []
+      root.providerGroups = Array.isArray(d.providerGroups) ? d.providerGroups.slice(0, 8) : []
+      var incomingRaw = Array.isArray(d.threads) ? d.threads.slice(0, 40) : []
+      var patched = root.applyOptimisticOverrides(incomingRaw)
+      var incomingThreads = patched.threads
+      root.checkAttentionNotifications(incomingThreads)
+      if (!root.editingActive) {
+        root.threads = incomingThreads
+      }
+      if (patched.applied || root.actionBusy) {
+        recomputeCountsFromThreads(root.threads)
+      } else if (d.counts && typeof d.counts === "object") {
         root.approvalCount = Math.max(0, Math.min(999, Number(d.counts.approval) || 0))
         root.inputCount = Math.max(0, Math.min(999, Number(d.counts.input) || 0))
         root.failedCount = Math.max(0, Math.min(999, Number(d.counts.failed) || 0))
@@ -390,14 +449,6 @@ Panel {
         root.readyCount = Math.max(0, Math.min(999, Number(d.counts.ready) || 0))
         root.snoozedCount = Math.max(0, Math.min(999, Number(d.counts.snoozed) || 0))
         root.settledCount = Math.max(0, Math.min(999, Number(d.counts.settled) || 0))
-      }
-      root.projects = Array.isArray(d.projects) ? d.projects.slice(0, 8) : []
-      root.providers = Array.isArray(d.providers) ? d.providers.slice(0, 8) : []
-      root.providerGroups = Array.isArray(d.providerGroups) ? d.providerGroups.slice(0, 8) : []
-      var incomingThreads = Array.isArray(d.threads) ? d.threads.slice(0, 40) : []
-      root.checkAttentionNotifications(incomingThreads)
-      if (!root.editingActive) {
-        root.threads = incomingThreads
       }
       root.environments = Array.isArray(d.environments) ? d.environments.slice(0, 16) : []
       root.reachableEnvs = Math.max(0, Math.min(99, Number(d.reachableEnvs) || 0))
@@ -414,16 +465,18 @@ Panel {
   }
 
   function runHelperAction(args) {
-    if (!Array.isArray(args) || args.length === 0 || actionProc.running) return
+    if (!Array.isArray(args) || args.length === 0 || actionProc.running) return false
     actionBusy = true
     actionProc.command = ["python3", helperPath].concat(args)
     actionProc.running = true
+    return true
   }
 
   function handleActionResult(raw) {
     actionBusy = false
     var trimmed = String(raw || "").trim()
     if (trimmed === "") {
+      root.optimisticOverrides = ({})
       refreshStatus(false)
       return
     }
@@ -504,9 +557,13 @@ Panel {
           return
         }
       } else if (d.error) {
+        root.optimisticOverrides = ({})
+        console.warn("poitee.t3code action failed:", d.action || "", d.error)
         showToast(strings.t("toast.error").arg(String(d.error).slice(0, 100)), true)
       }
     } catch (e) {
+      root.optimisticOverrides = ({})
+      console.warn("poitee.t3code action parse error:", trimmed.slice(0, 160))
       showToast(strings.t("toast.error").arg(trimmed.slice(0, 100)), true)
     }
     refreshStatus(false)
@@ -583,6 +640,13 @@ Panel {
     root.settledCount = c.settled
   }
 
+  function recordOptimisticOverride(threadId, envId, patch) {
+    var next = Object.assign({}, root.optimisticOverrides || ({}))
+    next[String(envId || "") + "|" + String(threadId)] = Object.assign({ untilMs: Date.now() + 30000 }, patch)
+    root.optimisticOverrides = next
+    root.actionGen = root.actionGen + 1
+  }
+
   function optimisticUpdateThread(threadId, envId, patchFn) {
     var next = []
     var changed = false
@@ -604,72 +668,92 @@ Panel {
   }
 
   function settleOrUnsettle(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || actionProc.running) return
+    var tid = String(threadObj.id)
     var act = String(threadObj.phase) === "settled" ? "unsettle" : "settle"
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) {
-      t.phase = (act === "settle") ? "settled" : "ready"
+    var nextPhase = (act === "settle") ? "settled" : "ready"
+    if (!runHelperAction(envId !== "" ? [act, tid, envId] : [act, tid])) return
+    recordOptimisticOverride(tid, envId, act === "settle" ? { phase: nextPhase, pinned: false } : { phase: nextPhase })
+    optimisticUpdateThread(tid, envId, function(t) {
+      t.phase = nextPhase
+      if (act === "settle") t.pinned = false
     })
-    runHelperAction(envId !== "" ? [act, String(threadObj.id), envId] : [act, String(threadObj.id)])
   }
 
   function snoozeThread(threadId, preset, envId) {
-    if (!Sanitize.isSafeId(threadId)) return
+    if (!Sanitize.isSafeId(threadId) || actionProc.running) return
+    var tid = String(threadId)
     var targetEnv = Sanitize.isSafeId(envId) ? String(envId) : ""
+    var args = targetEnv !== ""
+      ? ["snooze", tid, String(preset || "1h"), targetEnv]
+      : ["snooze", tid, String(preset || "1h")]
+    if (!runHelperAction(args)) return
     snoozeThreadId = ""
     snoozeEnvId = ""
-    optimisticUpdateThread(threadId, targetEnv, function(t) { t.phase = "snoozed" })
-    var args = targetEnv !== ""
-      ? ["snooze", threadId, String(preset || "1h"), targetEnv]
-      : ["snooze", threadId, String(preset || "1h")]
-    runHelperAction(args)
+    recordOptimisticOverride(tid, targetEnv, { phase: "snoozed" })
+    optimisticUpdateThread(tid, targetEnv, function(t) { t.phase = "snoozed" })
   }
 
   function wakeThread(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || actionProc.running) return
+    var tid = String(threadObj.id)
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.phase = "ready" })
-    runHelperAction(envId !== "" ? ["wake", String(threadObj.id), envId] : ["wake", String(threadObj.id)])
+    if (!runHelperAction(envId !== "" ? ["wake", tid, envId] : ["wake", tid])) return
+    recordOptimisticOverride(tid, envId, { phase: "ready" })
+    optimisticUpdateThread(tid, envId, function(t) { t.phase = "ready" })
   }
 
   function resumeThread(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || actionProc.running) return
+    var tid = String(threadObj.id)
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.phase = "working" })
-    runHelperAction(envId !== "" ? ["resume", String(threadObj.id), envId] : ["resume", String(threadObj.id)])
+    if (!runHelperAction(envId !== "" ? ["resume", tid, envId] : ["resume", tid])) return
+    recordOptimisticOverride(tid, envId, { phase: "working" })
+    optimisticUpdateThread(tid, envId, function(t) { t.phase = "working" })
   }
 
   function approveThread(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || !Sanitize.isSafeId(threadObj.pendingApprovalId)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || !Sanitize.isSafeId(threadObj.pendingApprovalId) || actionProc.running) return
+    var tid = String(threadObj.id)
+    var reqId = String(threadObj.pendingApprovalId)
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.phase = "working"; t.pendingApprovalId = "" })
-    var args = ["approve", String(threadObj.id), String(threadObj.pendingApprovalId)]
+    var args = ["approve", tid, reqId]
     if (envId !== "") args.push(envId)
-    runHelperAction(args)
+    if (!runHelperAction(args)) return
+    recordOptimisticOverride(tid, envId, { phase: "working", pendingApprovalId: "" })
+    optimisticUpdateThread(tid, envId, function(t) { t.phase = "working"; t.pendingApprovalId = "" })
   }
 
   function declineThread(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || !Sanitize.isSafeId(threadObj.pendingApprovalId)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || !Sanitize.isSafeId(threadObj.pendingApprovalId) || actionProc.running) return
+    var tid = String(threadObj.id)
+    var reqId = String(threadObj.pendingApprovalId)
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.phase = "working"; t.pendingApprovalId = "" })
-    var args = ["decline", String(threadObj.id), String(threadObj.pendingApprovalId)]
+    var args = ["decline", tid, reqId]
     if (envId !== "") args.push(envId)
-    runHelperAction(args)
+    if (!runHelperAction(args)) return
+    recordOptimisticOverride(tid, envId, { phase: "working", pendingApprovalId: "" })
+    optimisticUpdateThread(tid, envId, function(t) { t.phase = "working"; t.pendingApprovalId = "" })
   }
 
   function stopThread(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || actionProc.running) return
+    var tid = String(threadObj.id)
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.phase = "ready"; t.subagentCount = 0 })
-    runHelperAction(envId !== "" ? ["stop", String(threadObj.id), envId] : ["stop", String(threadObj.id)])
+    if (!runHelperAction(envId !== "" ? ["stop", tid, envId] : ["stop", tid])) return
+    recordOptimisticOverride(tid, envId, { phase: "ready", subagentCount: 0 })
+    optimisticUpdateThread(tid, envId, function(t) { t.phase = "ready"; t.subagentCount = 0 })
   }
 
   function pinOrUnpin(threadObj) {
-    if (!threadObj || !Sanitize.isSafeId(threadObj.id)) return
+    if (!threadObj || !Sanitize.isSafeId(threadObj.id) || actionProc.running) return
+    var tid = String(threadObj.id)
     var act = Boolean(threadObj.pinned) ? "unpin" : "pin"
     var envId = Sanitize.isSafeId(threadObj.environmentId) ? String(threadObj.environmentId) : ""
-    optimisticUpdateThread(threadObj.id, envId, function(t) { t.pinned = (act === "pin") })
-    runHelperAction(envId !== "" ? [act, String(threadObj.id), envId] : [act, String(threadObj.id)])
+    if (!runHelperAction(envId !== "" ? [act, tid, envId] : [act, tid])) return
+    recordOptimisticOverride(tid, envId, { pinned: (act === "pin") })
+    optimisticUpdateThread(tid, envId, function(t) { t.pinned = (act === "pin") })
   }
 
   function checkAttentionNotifications(threadList) {
@@ -865,7 +949,13 @@ Panel {
       waitForEnd: true
       onStreamFinished: root.applyStatus(text, true)
     }
-    onExited: root.syncingFleet = false
+    onExited: {
+      root.syncingFleet = false
+      if (root.pendingFleetResync) {
+        root.pendingFleetResync = false
+        root.refreshStatus(true)
+      }
+    }
   }
 
   Process {
@@ -889,8 +979,11 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var err = String(text || "").trim()
-        if (err !== "" && root.toastText === "") {
-          root.showToast(strings.t("toast.error").arg(err.slice(0, 100)), true)
+        if (err !== "") {
+          console.warn("poitee.t3code actionProc stderr:", err.slice(0, 200))
+          if (root.toastText === "") {
+            root.showToast(strings.t("toast.error").arg(err.slice(0, 100)), true)
+          }
         }
       }
     }
@@ -901,7 +994,7 @@ Panel {
     id: liveTimer
     interval: 3000
     repeat: true
-    running: root.opened && !root.demoMode && !root.editingActive
+    running: root.opened && !root.demoMode && !root.editingActive && !root.actionBusy
     onTriggered: {
       root.liveTickCount = root.liveTickCount + 1
       var doFleet = root.syncFleetEnabled && (root.liveTickCount % 4 === 0)
