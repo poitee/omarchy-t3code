@@ -280,7 +280,7 @@ db_path = t3_home / "userdata" / "statev2.sqlite"
 threads = []
 if db_path.is_file():
     conn = None
-    for uri in (f"file:{db_path}?mode=ro", f"file:{db_path}?mode=ro&immutable=1"):
+    for uri in (f"{db_path.as_uri()}?mode=ro", f"{db_path.as_uri()}?mode=ro&immutable=1"):
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=1.0)
             break
@@ -354,15 +354,28 @@ home = Path.home()
 t3_home = Path(os.environ.get("T3CODE_HOME") or (home / ".t3")).expanduser()
 rt = json.loads((t3_home / "userdata/server-runtime.json").read_text(encoding="utf-8"))
 origin = rt.get("origin") or f"http://{rt.get('host', '127.0.0.1')}:{rt.get('port', 3773)}"
-t3 = shutil.which("t3") or ""
-for cand in (str(home / ".local/bin/t3"), str(t3_home / "bin/t3")):
-    if not t3 and os.access(cand, os.X_OK):
-        t3 = cand
+t3 = ""
+for name in (("t3.cmd", "t3.exe", "t3") if os.name == "nt" else ("t3",)):
+    found = shutil.which(name)
+    if found:
+        t3 = found
+        break
+if not t3:
+    cands = (
+        (t3_home / "bin" / "t3.cmd", t3_home / "bin" / "t3.exe", home / ".local" / "bin" / "t3.cmd", home / ".local" / "bin" / "t3.exe")
+        if os.name == "nt"
+        else (home / ".local" / "bin" / "t3", t3_home / "bin" / "t3")
+    )
+    for cand in cands:
+        if cand.is_file() and (os.name == "nt" or os.access(str(cand), os.X_OK)):
+            t3 = str(cand)
+            break
 t3 = t3 or "t3"
+t3_prefix = ["cmd", "/c", t3] if (os.name == "nt" and t3.lower().endswith((".cmd", ".bat"))) else [t3]
 
 out = subprocess.run(
-    [t3, "auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "1m", "--label", "omarchy-t3-usage", "--json"],
-    capture_output=True, text=True, timeout=12, check=False,
+    t3_prefix + ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "1m", "--label", "omarchy-t3-usage", "--json"],
+    capture_output=True, text=True, timeout=16, check=False,
 )
 if out.returncode != 0:
     print("[]")
@@ -489,7 +502,10 @@ try:
         except OSError: pass
 finally:
     if sid:
-        subprocess.Popen([t3, "auth", "session", "revoke", sid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if os.name != "nt":
+            kw["start_new_session"] = True
+        subprocess.Popen(t3_prefix + ["auth", "session", "revoke", sid], **kw)
 print(json.dumps(accounts))
 """
 
@@ -504,16 +520,29 @@ home = Path.home()
 t3_home = Path(os.environ.get("T3CODE_HOME") or (home / ".t3")).expanduser()
 rt = json.loads((t3_home / "userdata/server-runtime.json").read_text(encoding="utf-8"))
 origin = rt.get("origin") or f"http://{rt.get('host', '127.0.0.1')}:{rt.get('port', 3773)}"
-t3 = shutil.which("t3") or ""
-for cand in (str(home / ".local/bin/t3"), str(t3_home / "bin/t3")):
-    if not t3 and os.access(cand, os.X_OK):
-        t3 = cand
+t3 = ""
+for name in (("t3.cmd", "t3.exe", "t3") if os.name == "nt" else ("t3",)):
+    found = shutil.which(name)
+    if found:
+        t3 = found
+        break
+if not t3:
+    cands = (
+        (t3_home / "bin" / "t3.cmd", t3_home / "bin" / "t3.exe", home / ".local" / "bin" / "t3.cmd", home / ".local" / "bin" / "t3.exe")
+        if os.name == "nt"
+        else (home / ".local" / "bin" / "t3", t3_home / "bin" / "t3")
+    )
+    for cand in cands:
+        if cand.is_file() and (os.name == "nt" or os.access(str(cand), os.X_OK)):
+            t3 = str(cand)
+            break
 t3 = t3 or "t3"
+t3_prefix = ["cmd", "/c", t3] if (os.name == "nt" and t3.lower().endswith((".cmd", ".bat"))) else [t3]
 
 out = subprocess.run(
-    [t3, "auth", "session", "issue", "--scope", "orchestration:read", "--scope", "orchestration:operate",
+    t3_prefix + ["auth", "session", "issue", "--scope", "orchestration:read", "--scope", "orchestration:operate",
      "--ttl", "2m", "--label", "omarchy-t3-widget", "--json"],
-    capture_output=True, text=True, timeout=15, check=False,
+    capture_output=True, text=True, timeout=22, check=False,
 )
 if out.returncode != 0:
     raise SystemExit((out.stderr or out.stdout or "t3 auth failed").strip()[:160])
@@ -524,7 +553,7 @@ try:
         f"{origin.rstrip('/')}/api/auth/websocket-ticket/rpc",
         method="POST", data=b"", headers={"Authorization": f"Bearer {sess['token']}"},
     )
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with urllib.request.urlopen(req, timeout=6) as resp:
         ticket = json.loads(resp.read().decode("utf-8"))["ticket"]
     u = urlsplit(origin)
     host, port = u.hostname or "127.0.0.1", u.port or 3773
@@ -539,10 +568,10 @@ try:
         head = b""
         while b"\r\n\r\n" not in head:
             c = sock.recv(4096)
-            if not c: raise RuntimeError("closed")
+            if not c: raise SystemExit("T3 Code closed connection")
             head += c
         if b" 101 " not in head.split(b"\r\n", 1)[0] + b" ":
-            raise RuntimeError("ws upgrade failed")
+            raise SystemExit("ws upgrade failed")
         buf = [head.split(b"\r\n\r\n", 1)[1]]
         def send(txt, op=1):
             d = txt.encode(); m = os.urandom(4); n = len(d)
@@ -551,7 +580,7 @@ try:
         def need(n):
             while len(buf[0]) < n:
                 c = sock.recv(65536)
-                if not c: raise RuntimeError("closed")
+                if not c: raise SystemExit("T3 Code closed connection")
                 buf[0] += c
             res, buf[0] = buf[0][:n], buf[0][n:]
             return res
@@ -563,7 +592,7 @@ try:
             if n == 126: n = int.from_bytes(need(2), "big")
             elif n == 127: n = int.from_bytes(need(8), "big")
             d = need(n)
-            if op == 8: raise RuntimeError("closed")
+            if op == 8: raise SystemExit("T3 Code closed connection")
             if op == 9: send(d.decode("utf-8", "replace"), 10); continue
             if op not in (0, 1): continue
             msg_b += d
@@ -575,7 +604,14 @@ try:
                 elif m.get("_tag") == "Exit" and m.get("requestId") == "1":
                     ex = m.get("exit") or {}
                     if ex.get("_tag") != "Success":
-                        raise RuntimeError(json.dumps(ex)[:160])
+                        err_msg = ""
+                        for c_item in (ex.get("cause") or []):
+                            if isinstance(c_item, dict):
+                                e_obj = c_item.get("error")
+                                if isinstance(e_obj, dict) and e_obj.get("message"):
+                                    err_msg = str(e_obj["message"])
+                                    break
+                        raise SystemExit((err_msg or json.dumps(ex))[:160])
                     print(json.dumps({"ok": True}))
                     sys.exit(0)
             msg_b = b""
@@ -584,7 +620,10 @@ try:
         except OSError: pass
 finally:
     if sid:
-        subprocess.Popen([t3, "auth", "session", "revoke", sid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if os.name != "nt":
+            kw["start_new_session"] = True
+        subprocess.Popen(t3_prefix + ["auth", "session", "revoke", sid], **kw)
 """
 
 
@@ -1479,7 +1518,7 @@ def fetch_usage_limit_sources_remote(host: str) -> list:
         return []
     try:
         script_b64 = base64.b64encode(REMOTE_ULS_SCRIPT.encode("utf-8")).decode("ascii")
-        remote_cmd = f"python3 -c 'import base64;exec(base64.b64decode(\"{script_b64}\"))'"
+        remote_cmd = f"python3 -c \"import base64;exec(base64.b64decode('{script_b64}'))\""
         proc = subprocess.run(
             ssh_base_args(2) + ["--", host, remote_cmd],
             capture_output=True, text=True, timeout=7.0, check=False,
@@ -1507,7 +1546,7 @@ def fetch_remote_env_and_threads(env: dict) -> tuple:
         return e_out, [], [], []
     try:
         script_b64 = base64.b64encode(REMOTE_SYNC_SCRIPT.encode("utf-8")).decode("ascii")
-        remote_cmd = f"python3 -c 'import base64;exec(base64.b64decode(\"{script_b64}\"))'"
+        remote_cmd = f"python3 -c \"import base64;exec(base64.b64decode('{script_b64}'))\""
         proc = subprocess.run(
             ssh_base_args(2) + ["--", host, remote_cmd],
             input=THREAD_QUERY_SQL,
@@ -1935,17 +1974,65 @@ def dispatch_remote_rpc(env_id: str, command: dict) -> None:
     if not env or not SAFE_HOST_RE.match(host):
         raise RuntimeError("Unknown linked environment")
     script_b64 = base64.b64encode(REMOTE_RPC_SCRIPT.encode("utf-8")).decode("ascii")
-    remote_cmd = f"python3 -c 'import base64;exec(base64.b64decode(\"{script_b64}\"))'"
+    remote_cmd = f"python3 -c \"import base64;exec(base64.b64decode('{script_b64}'))\""
     proc = subprocess.run(
         ssh_base_args(2) + ["--", host, remote_cmd],
         input=json.dumps(command),
         capture_output=True,
         text=True,
-        timeout=16.0,
+        timeout=26.0,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(bound_str(proc.stderr or proc.stdout or "Remote T3 command failed", 140))
+
+
+def patch_fleet_cache_thread(thread_id: str, env_id: str, action: str) -> None:
+    """Update the cached remote thread immediately after a successful remote RPC
+    so non-sync status polls never revert the UI back to stale fleet cache state.
+    """
+    cache = read_fleet_cache()
+    if not cache:
+        return
+    remote_threads = cache.get("remoteThreads")
+    if not isinstance(remote_threads, list):
+        return
+    changed = False
+    updated = []
+    for t in remote_threads:
+        if isinstance(t, dict) and str(t.get("id") or "") == thread_id and str(t.get("environmentId") or "") == env_id:
+            copy = dict(t)
+            if action == "settle":
+                copy["phase"] = "settled"
+                copy["pinned"] = False
+            elif action == "unsettle":
+                copy["phase"] = "ready"
+            elif action == "snooze":
+                copy["phase"] = "snoozed"
+            elif action in ("wake", "unsnooze"):
+                copy["phase"] = "ready"
+            elif action == "stop":
+                copy["phase"] = "ready"
+                copy["subagentCount"] = 0
+            elif action == "pin":
+                copy["pinned"] = True
+            elif action == "unpin":
+                copy["pinned"] = False
+            elif action in ("approve", "decline"):
+                copy["phase"] = "working"
+                copy["pendingApprovalId"] = ""
+            updated.append(copy)
+            changed = True
+        else:
+            updated.append(t)
+    if changed:
+        write_fleet_cache(
+            cache.get("environments") or [],
+            updated,
+            cache.get("remoteAccounts") or [],
+            cache.get("sourceAccounts") or [],
+            float(cache.get("sourceAccountsTs") or 0.0),
+        )
 
 
 def compute_snooze_until(preset: str) -> str:
@@ -2016,6 +2103,7 @@ def cmd_thread_act(action: str, thread_id: str, env_id: str = "", extra: str = "
             dispatch_local_rpc(command)
         else:
             dispatch_remote_rpc(env_id, command)
+            patch_fleet_cache_thread(thread_id, env_id, action)
         print(json.dumps({"ok": True, "action": action, "threadId": thread_id, "environmentId": env_id}))
     except Exception as exc:
         print(json.dumps({"ok": False, "action": action, "error": bound_str(str(exc), 140)}))
